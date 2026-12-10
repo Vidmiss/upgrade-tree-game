@@ -1,20 +1,30 @@
 # ⚡ Crystal Ascension: an upgrade tree game for Roblox
 
-Click the Energy Crystal, spend Energy in a branching **upgrade tree**, collect orbs and Ascend for permanent boosts.
+Click the Energy Crystal, spend Energy in a branching **upgrade tree**, then Rebirth, Ascend and beyond for new currencies and trees.
 
 ## How the game plays
 
-1. **Click the glowing crystal** to earn ⚡ Energy.
-2. Walk onto the glowing **MAIN TREE** platform behind the crystal. Every upgrade is a panel on the floor.
-3. **Click or tap a panel** to buy a level. **Hold** to keep buying. Press **F** (or the on-screen **MAX** button) to buy as many levels as you can afford of the panel you're standing on or pointing at. A panel unlocks once every panel connected below it is at least level 1. Grey means locked, blue means unlocked, green means affordable and gold means maxed.
-4. The tree starts at **First Spark** and splits into three branches:
+1. **Click the glowing crystal** to earn ⚡ Energy. It also clicks itself once every 5 seconds, so Energy trickles in even when you're idle.
+2. Walk to the **MAIN TREE** behind the crystal. Every upgrade is a panel lying on the ground.
+3. **Walk onto a panel** to buy as many levels as you can afford. You can also **click or tap** a panel to buy one level, **hold** to keep buying, or press **F** (or the on-screen **MAX** button) to buy max of the panel you're standing on or pointing at. At first only **First Spark** is on the floor. A panel appears once every panel it connects to is at least level 1. In the Main Tree, blue-grey means not bought yet, dark blue means owned but the next level is too expensive, glowing blue means you can afford it and yellow means maxed. The other trees use the same scheme in their own currency's colour, with a pale, softly glowing panel for maxed.
+4. The Main Tree starts at **First Spark** and splits into three branches that meet at **Singularity**. Power and Explorer each fork into two paths that join again, and Economy needs a side path from each of them:
    | Branch | What it does |
    |---|---|
-   | 🔴 **Power** | More Energy per click, crit chance and crit damage |
+   | 🔴 **Power** | More Energy per click, crit chance and crit damage, a faster crystal |
    | 🔵 **Economy** | Passive Energy per second and income multipliers |
-   | 🟢 **Explorer** | Walk speed, jump power, **Energy Orbs** that spawn around the map, orb value and orb magnet range |
-5. **🌌 Singularity**, the capstone node, needs the end of all three branches and doubles all income.
-6. **Ascend:** after earning 1M Energy in one run, you can reset your tree for **Shards**. Each Shard gives +10% income forever.
+   | 🟢 **Explorer** | Walk speed, jump power, crit chance and a little extra income |
+5. **Resets.** Buying a tree's last upgrade reveals a reset panel just past it. Click it twice to reset everything before it for a new currency, which you spend in that currency's own tree. Each reset needs more than the last.
+
+   | Currency | Earned by | Needs |
+   |---|---|---|
+   | Energy | Clicking and passive income | |
+   | Rebirth Points | **Rebirth** (end of the Main Tree) | Singularity, plus 10M Energy earned this run (x3 per Rebirth) |
+   | Shards | **Ascend** (end of the Rebirth Tree) | Ember Apex, plus Rebirth Points earned this run |
+   | Aether | **Transcend** (end of the Ascension Tree) | Astral Apex, plus Shards earned this run |
+   | Umbra | **Eclipse** (end of the Aether Tree) | Aether Apex, plus Aether earned this run |
+   | Prism | **Genesis** (end of the Umbra Tree) | Umbral Apex, plus Umbra earned this run |
+
+   Every higher tree boosts the currencies below it, and four of its upgrades also reveal a new upgrade in the tree below (their info card says which). Those branch off to the sides of that tree. The six trees stand one after another behind the crystal, each a little past the previous one's reset panel, with no line joining them. A tree stays hidden until you first reach its currency. Every tree you haven't reached yet is buried under one big hill. The section over a tree opens for good the first time you reach that tree's currency, so the valley grows with every new currency. When it opens, it sinks into the ground with a rumble and smoke.
 
 Progress saves with DataStores: on leave, every 60 seconds, and on server shutdown.
 
@@ -22,9 +32,10 @@ Progress saves with DataStores: on leave, every 60 seconds, and on server shutdo
 
 ```
 default.project.json              Rojo project file (optional)
-src/shared/UpgradeTree.lua        ModuleScript: every upgrade, its cost and its effects
-src/server/GameServer.server.lua  Script: data, saving, clicks, orbs, purchases
-src/client/TreeUI.client.lua      LocalScript: HUD, tree view, details panel, effects
+src/shared/UpgradeTree.lua        ModuleScript: currencies, every upgrade, costs, effects and resets
+src/server/GameServer.server.lua  Script: data, saving, clicks, purchases, resets
+src/server/Valley.server.lua      Script: daytime sky, the valley, mountains, trees and the fence around it
+src/client/TreeUI.client.lua      LocalScript: currency HUD, panel colours, buying, info card, effects
 ```
 
 The scripts build everything they need themselves, including the crystal, remotes, GUI and leaderstats, so any place works. The **Baseplate** template is the easiest start.
@@ -37,6 +48,7 @@ In Roblox Studio, open a new **Baseplate** place, then:
 |---|---|---|---|
 | **ModuleScript** | ReplicatedStorage | `UpgradeTree` | `src/shared/UpgradeTree.lua` |
 | **Script** | ServerScriptService | `GameServer` | `src/server/GameServer.server.lua` |
+| **Script** | ServerScriptService | `Valley` | `src/server/Valley.server.lua` |
 | **LocalScript** | StarterPlayer → StarterPlayerScripts | `TreeUI` | `src/client/TreeUI.client.lua` |
 
 The ModuleScript has to be named exactly `UpgradeTree`. Press **Play**.
@@ -53,27 +65,27 @@ rojo build -o UpgradeTreeGame.rbxlx
 
 Saving needs DataStore access. Publish the place, then turn on **Game Settings → Security → Enable Studio Access to API Services**. If access is off, the game still runs and only prints a warning. It never overwrites saved data after a failed load.
 
-## Customising the tree
+## Customising the trees
 
-All upgrades live in the `Tree.Nodes` table in `UpgradeTree.lua`. The server builds the 3D platform, panels and beams from it, and `pos` is the panel's (column, row) on the platform: row 0 is the start, and rows grow away from it. To add one:
+Everything lives in `UpgradeTree.lua`, and the server builds the 3D trees from it:
 
-```lua
-{
-    id = "overclock", name = "Overclock", icon = "🔧", branch = "Economy",
-    desc = "+200 Energy per second.",
-    pos = Vector2.new(1, 4),          -- (column, row) on the platform
-    baseCost = 250_000, costGrowth = 1.8, maxLevel = 10,
-    requires = { "fusion" },          -- connecting lines are drawn automatically
-    effects = { { stat = "Passive", add = 200 } },
-},
-```
+* `Tree.Layers`: the six currencies in order, with each one's colour, position, cost curve and reset requirement (`reqBase`, `reqGrowth`).
+* `SLOTS`: the 22-slot layout every tree shares (column, row and which slots each one requires).
+* `UNLOCKERS`: which upgrade in the tree above reveals each of the four unlock slots (`x1`-`x4`).
+* `MAIN`: what sits in each slot of the Main Tree (id, name, max level, effects).
+* `prestigeRecipe`: what sits in each slot of the five higher trees, scaled to the tree's place in the chain.
 
-The server and the UI both read this table, so the new node is drawn, connected, priced and checked by the server with no other changes. You can use any stat in `Tree.BaseStats`. Use `costGrowth` and `maxLevel` to balance it, and `ASCEND_MIN` and `SHARD_BONUS` to tune prestige.
+An effect either adds to a stat (`add`) or multiplies it per level (`mul`). You can use any stat in `Tree.BaseStats`. The module checks itself on load and errors if a tree is missing a slot or names an unknown stat or upgrade.
 
 To use your own crystal model, put a Part named **`EnergyCrystal`** in Workspace. The server uses it instead of building one.
 
+## Developer panel
+
+A **DEV** button at the top-left opens buttons that add a lot of any currency (1T Energy, or 1M of the others, per click) and reveal every tree. Only you see it: in Studio, and in live servers for the place's owner. To let someone else use it, add their UserId to `ADMIN_USER_IDS` in `GameServer.server.lua`. The server checks every request, so no one else can call it. Change the amounts with `DEV_GRANT_ENERGY` and `DEV_GRANT_OTHER` in `UpgradeTree.lua`.
+
+Resources from the panel are saved like any others. In Studio that means your test save, but only if Studio has API access.
+
 ## Anti-cheat notes
 
-* The client only *requests* purchases. The server checks the cost, the max level and the requirements.
-* Crystal clicks go through a server ClickDetector and are capped at 15 per second.
-* Orbs are spawned and collected on the server, using the player's distance and magnet stat.
+* The client only *requests* purchases and resets. The server checks the cost, the max level, the requirements and the reset rules.
+* Crystal clicks go through a server ClickDetector and obey a cooldown on the server: 1 second at first, down to 0.2 s with **Quick Hands**.

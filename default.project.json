@@ -2,11 +2,15 @@
   "name": "UpgradeTreeGame",
   "tree": {
     "$className": "DataModel",
+    "Lighting": {
+      "$properties": { "Technology": "Future" }
+    },
     "ReplicatedStorage": {
       "UpgradeTree": { "$path": "src/shared/UpgradeTree.lua" }
     },
     "ServerScriptService": {
-      "GameServer": { "$path": "src/server/GameServer.server.lua" }
+      "GameServer": { "$path": "src/server/GameServer.server.lua" },
+      "Valley": { "$path": "src/server/Valley.server.lua" }
     },
     "StarterPlayer": {
       "StarterPlayerScripts": {

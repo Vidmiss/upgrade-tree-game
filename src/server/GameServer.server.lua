@@ -1,18 +1,23 @@
 -- GameServer (Script in ServerScriptService)
--- Owns all player data. The client can only *ask* to buy an upgrade; the
--- server checks requirements and cost using the shared UpgradeTree module.
+-- Owns all player data. The client can only *ask* to buy an upgrade or to
+-- reset; the server checks everything using the shared UpgradeTree module.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local DataStoreService = game:GetService("DataStoreService")
+local RunService = game:GetService("RunService")
 
 local Tree = require(ReplicatedStorage:WaitForChild("UpgradeTree"))
 
-local DATASTORE_NAME = "UpgradeTreeData_v1"
+local DATASTORE_NAME = "UpgradeTreeData_v1" -- same store as before; old saves are migrated on load
 local AUTOSAVE_INTERVAL = 60
-local MAX_CLICKS_PER_SECOND = 15
-local MAX_ORBS_PER_PLAYER = 12
+local CLICK_GRACE = 0.05 -- seconds of slack so network jitter doesn't eat a click made right as the cooldown ends
 local CRYSTAL_POSITION = Vector3.new(0, 0, -30)
+local MAIN = Tree.Layers[1].id
+
+-- Developer panel (free currencies, reveal trees). Allowed in Studio, for the
+-- place's owner, and for any UserId listed here.
+local ADMIN_USER_IDS: { number } = {}
 
 ---------------------------------------------------------------------------
 -- Remotes
@@ -28,14 +33,15 @@ local function makeRemote(className: string, name: string)
 end
 
 local PurchaseRF = makeRemote("RemoteFunction", "Purchase") :: RemoteFunction
-local AscendRF = makeRemote("RemoteFunction", "Ascend") :: RemoteFunction
+local ResetRF = makeRemote("RemoteFunction", "Reset") :: RemoteFunction
 local GetStateRF = makeRemote("RemoteFunction", "GetState") :: RemoteFunction
 local StateUpdateRE = makeRemote("RemoteEvent", "StateUpdate") :: RemoteEvent
 local GainFxRE = makeRemote("RemoteEvent", "GainFx") :: RemoteEvent
+local AdminRF = makeRemote("RemoteFunction", "Admin") :: RemoteFunction
 remotes.Parent = ReplicatedStorage
 
 ---------------------------------------------------------------------------
--- World: the Energy Crystal and the orb folder
+-- World: the Energy Crystal
 ---------------------------------------------------------------------------
 local function buildCrystal(): BasePart
 	local existing = workspace:FindFirstChild("EnergyCrystal")
@@ -78,7 +84,7 @@ local function buildCrystal(): BasePart
 	local label = Instance.new("TextLabel")
 	label.Size = UDim2.fromScale(1, 1)
 	label.BackgroundTransparency = 1
-	label.Text = "⚡ CLICK THE CRYSTAL ⚡"
+	label.Text = "CLICK THE CRYSTAL"
 	label.TextColor3 = Color3.new(1, 1, 1)
 	label.TextStrokeTransparency = 0.3
 	label.Font = Enum.Font.GothamBlack
@@ -93,12 +99,9 @@ local detector = crystal:FindFirstChildOfClass("ClickDetector") or Instance.new(
 detector.MaxActivationDistance = 60
 detector.Parent = crystal
 
-local orbFolder = Instance.new("Folder")
-orbFolder.Name = "TreeOrbs"
-orbFolder.Parent = workspace
 
 ---------------------------------------------------------------------------
--- World: one glowing platform per tree, generated from UpgradeTree.lua.
+-- World: each tree laid out on the ground, generated from UpgradeTree.lua.
 -- Panels are shared parts; each client colours them for its own progress.
 ---------------------------------------------------------------------------
 local function makePart(props: { [string]: any }): BasePart
@@ -116,69 +119,60 @@ local function makePart(props: { [string]: any }): BasePart
 	return p
 end
 
-local function buildTree(treeId: string, def, parent: Instance)
+-- Lays a part flat with its Front face up and its top edge pointing away from the
+-- tree's start (-Z). A Top-face SurfaceGui runs along the part's short side (squished
+-- text); a Front-face one is upright and runs along X. Size is then (width, depth, thickness).
+local function flatCFrame(pos: Vector3): CFrame
+	return CFrame.lookAt(pos, pos + Vector3.yAxis, -Vector3.zAxis)
+end
+
+local function groundColor(color: Color3): Color3
+	return color:Lerp(Color3.new(0, 0, 0.08), 0.82)
+end
+
+local function buildTree(k: number, parent: Instance)
+	local layer = Tree.Layers[k]
 	local L = Tree.Layout
 	local model = Instance.new("Model")
-	model.Name = treeId
+	model.Name = layer.id
 	model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent -- clients always have the whole tree
 
 	local nodes = {}
-	local minCol, maxCol, maxRow = math.huge, -math.huge, 0
+	local minCol = math.huge
 	for _, node in ipairs(Tree.Nodes) do
-		if node.tree == treeId then
+		if node.tree == layer.id then
 			table.insert(nodes, node)
 			minCol = math.min(minCol, node.pos.X)
-			maxCol = math.max(maxCol, node.pos.X)
-			maxRow = math.max(maxRow, node.pos.Y)
 		end
 	end
 
-	-- Platform + neon rails
-	local o = def.origin
+	-- No platform: the tree lies directly on the ground.
+	local o = layer.origin
 	local left = o.X + minCol * L.SpacingX - L.PanelSize.X / 2 - L.Margin
-	local right = o.X + maxCol * L.SpacingX + L.PanelSize.X / 2 + L.Margin
 	local near = o.Z + L.PanelSize.Z / 2 + L.NearMargin
-	local far = o.Z - maxRow * L.SpacingZ - L.PanelSize.Z / 2 - L.Margin
-	local w, d = right - left, near - far
-	local cx, cz = (left + right) / 2, (near + far) / 2
-	local top = L.PlatformTop
+	local top = L.GroundY
 
-	makePart({
-		Name = "Platform",
-		Size = Vector3.new(w, 1, d),
-		Position = Vector3.new(cx, top - 0.5, cz),
-		Color = def.color:Lerp(Color3.new(0, 0, 0.08), 0.82),
-		CanQuery = false,
-		Parent = model,
-	})
-	local rails = {
-		{ Vector3.new(w + 1, 1.2, 1), Vector3.new(cx, top - 0.4, near) },
-		{ Vector3.new(w + 1, 1.2, 1), Vector3.new(cx, top - 0.4, far) },
-		{ Vector3.new(1, 1.2, d + 1), Vector3.new(left, top - 0.4, cz) },
-		{ Vector3.new(1, 1.2, d + 1), Vector3.new(right, top - 0.4, cz) },
-	}
-	for _, r in ipairs(rails) do
-		makePart({
-			Name = "Rail", Size = r[1], Position = r[2], Color = def.color,
-			Material = Enum.Material.Neon, CanQuery = false, Parent = model,
-		})
-	end
-
-	-- Big floor label in the near-left corner
+	-- Big floor label in the near-left corner: tree name, currency, and how it works
 	local labelPart = makePart({
 		Name = "FloorLabel",
-		Size = Vector3.new(44, 0.05, 12),
-		Position = Vector3.new(left + 24, top + 0.03, near - 8),
+		Size = Vector3.new(44, 18, 0.05),
+		CFrame = flatCFrame(Vector3.new(left + 24, top + 0.03, near - 10)),
 		Transparency = 1, CanCollide = false, CanQuery = false, CanTouch = false,
 		Parent = model,
 	})
+	labelPart:SetAttribute("FloorLabelFor", layer.id) -- clients hide it until that tree is reached
 	local sg = Instance.new("SurfaceGui")
-	sg.Face = Enum.NormalId.Top
+	sg.Face = Enum.NormalId.Front
 	sg.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
 	sg.PixelsPerStud = 25
 	sg.LightInfluence = 0
 	sg.Parent = labelPart
-	for i, info in ipairs({ { def.title, 0, 0.62, Enum.Font.GothamBlack }, { def.subtitle, 0.62, 0.38, Enum.Font.GothamBold } }) do
+	local lines = {
+		{ layer.name:upper(), 0, 0.4, Enum.Font.GothamBlack, 0.15 },
+		{ layer.currency:upper(), 0.4, 0.16, Enum.Font.GothamBold, 0.4 },
+		{ layer.description, 0.6, 0.4, Enum.Font.GothamMedium, 0.3 },
+	}
+	for _, info in ipairs(lines) do
 		local t = Instance.new("TextLabel")
 		t.BackgroundTransparency = 1
 		t.Position = UDim2.fromScale(0, info[2])
@@ -187,35 +181,42 @@ local function buildTree(treeId: string, def, parent: Instance)
 		t.Font = info[4]
 		t.TextScaled = true
 		t.TextXAlignment = Enum.TextXAlignment.Left
-		t.TextColor3 = def.color
-		t.TextTransparency = if i == 1 then 0.15 else 0.4
+		t.TextColor3 = layer.color
+		t.TextTransparency = info[5]
+		t.TextWrapped = true
 		t.Parent = sg
 	end
 
-	-- Beams to each requirement (lie flat under the panels)
+	-- Beams to each requirement in this tree (lie flat under the panels).
+	-- Requirements from another tree (unlocks) have no beam.
 	local beams = Instance.new("Folder")
 	beams.Name = "Beams"
 	beams.Parent = model
 	for _, node in ipairs(nodes) do
 		for _, reqId in ipairs(node.requires) do
-			local a = Tree.NodeWorldPosition(Tree.ById[reqId])
-			local b = Tree.NodeWorldPosition(node)
-			a = Vector3.new(a.X, top + 0.05, a.Z)
-			b = Vector3.new(b.X, top + 0.05, b.Z)
-			local beam = makePart({
-				Name = reqId .. "->" .. node.id,
-				Size = Vector3.new(0.8, 0.1, (b - a).Magnitude),
-				CFrame = CFrame.lookAt((a + b) / 2, b),
-				CanCollide = false, CanQuery = false, CanTouch = false,
-				Color = Color3.fromRGB(55, 58, 75),
-				Parent = beams,
-			})
-			beam:SetAttribute("BeamFrom", reqId)
-			beam:SetAttribute("BeamTo", node.id)
+			local req = Tree.ById[reqId]
+			if req.tree == node.tree then
+				local a = Tree.NodeWorldPosition(req)
+				local b = Tree.NodeWorldPosition(node)
+				a = Vector3.new(a.X, top + 0.05, a.Z)
+				b = Vector3.new(b.X, top + 0.05, b.Z)
+				local beam = makePart({
+					Name = reqId .. "->" .. node.id,
+					Size = Vector3.new(0.8, 0.1, (b - a).Magnitude),
+					CFrame = CFrame.lookAt((a + b) / 2, b),
+					CanCollide = false, CanQuery = false, CanTouch = false,
+					Color = Color3.fromRGB(55, 58, 75),
+					Transparency = 1, -- each client reveals what that player has unlocked
+					Parent = beams,
+				})
+				beam:SetAttribute("BeamFrom", reqId)
+				beam:SetAttribute("BeamTo", node.id)
+			end
 		end
 	end
 
-	-- Panels: the clickable/standable part, plus a wider glowing rim under it
+	-- Panels: the clickable/standable part, plus a wider stone rim under it.
+	-- Hidden here; each client shows only the ones that player has unlocked.
 	local panels = Instance.new("Folder")
 	panels.Name = "Panels"
 	panels.Parent = model
@@ -223,20 +224,39 @@ local function buildTree(treeId: string, def, parent: Instance)
 		local pos = Tree.NodeWorldPosition(node)
 		local panel = makePart({
 			Name = node.id,
-			Size = L.PanelSize,
-			Position = pos,
+			Size = Vector3.new(L.PanelSize.X, L.PanelSize.Z, L.PanelSize.Y),
+			CFrame = flatCFrame(pos),
 			Color = Color3.fromRGB(34, 36, 48),
+			Transparency = 1,
 			Parent = panels,
 		})
 		panel:SetAttribute("NodeId", node.id)
 		makePart({
+			-- A slightly wider, slightly lower block around the panel: reads as a bevelled border.
 			Name = "Rim",
-			Size = L.PanelSize + Vector3.new(1, -0.2, 1),
-			Position = Vector3.new(pos.X, top + (L.PanelSize.Y - 0.2) / 2, pos.Z),
+			Size = L.PanelSize + Vector3.new(1.2, -0.15, 1.2),
+			Position = Vector3.new(pos.X, top + (L.PanelSize.Y - 0.15) / 2, pos.Z),
 			Color = Color3.fromRGB(60, 62, 78),
+			Transparency = 1,
 			CanCollide = false, CanQuery = false, CanTouch = false,
 			Parent = panel,
 		})
+	end
+
+	-- Reset panel for the next layer, just past this tree's capstone.
+	local nextLayer = Tree.Layers[k + 1]
+	if nextLayer then
+		local pos = o + Vector3.new(0, top + L.PanelSize.Y / 2, -L.ResetRow * L.SpacingZ)
+		local resetPanel = makePart({
+			Name = "Reset_" .. nextLayer.id,
+			Size = Vector3.new(L.PanelSize.X * 1.5, L.PanelSize.Z, L.PanelSize.Y),
+			CFrame = flatCFrame(pos),
+			Color = groundColor(nextLayer.color),
+			Material = Enum.Material.Slate,
+			Transparency = 1,
+			Parent = panels,
+		})
+		resetPanel:SetAttribute("ResetLayer", nextLayer.id)
 	end
 
 	model.Parent = parent
@@ -244,8 +264,8 @@ end
 
 local treesFolder = Instance.new("Folder")
 treesFolder.Name = "UpgradeTrees"
-for treeId, def in pairs(Tree.Trees) do
-	buildTree(treeId, def, treesFolder)
+for k in ipairs(Tree.Layers) do
+	buildTree(k, treesFolder)
 end
 treesFolder.Parent = workspace
 
@@ -253,20 +273,21 @@ treesFolder.Parent = workspace
 -- Sessions
 ---------------------------------------------------------------------------
 type Session = {
-	energy: number,
-	runEarned: number,
-	totalEarned: number,
-	shards: number,
+	-- progress (saved); amounts/earned/resets are keyed by layer id
 	levels: { [string]: number },
+	amounts: { [string]: number },
+	earned: { [string]: number }, -- gained since that currency was last wiped
+	resets: { [string]: number }, -- resets of that layer since a higher reset
+	maxLayer: number, -- highest layer ever reached (which currencies the HUD shows)
+	totalEarned: number, -- lifetime Energy
+	-- runtime
 	stats: { [string]: number },
 	loaded: boolean,
 	loadFailed: boolean,
-	clickWindow: number,
-	clicks: number,
-	orbTimer: number,
-	orbs: { BasePart },
+	lastClick: number,
+	autoTimer: number,
 	energyValue: NumberValue,
-	shardValue: IntValue,
+	rebirthValue: IntValue,
 }
 
 local sessions: { [Player]: Session } = {}
@@ -295,13 +316,12 @@ local function keyFor(player: Player)
 	return "player_" .. player.UserId
 end
 
+local function stateFor(s: Session)
+	return { levels = s.levels, amounts = s.amounts, earned = s.earned, resets = s.resets, maxLayer = s.maxLayer }
+end
+
 local function pushState(player: Player, s: Session)
-	StateUpdateRE:FireClient(player, {
-		levels = s.levels,
-		shards = s.shards,
-		runEarned = s.runEarned,
-		energy = s.energy,
-	})
+	StateUpdateRE:FireClient(player, stateFor(s))
 end
 
 local function applyCharacterStats(player: Player, s: Session)
@@ -315,27 +335,20 @@ local function applyCharacterStats(player: Player, s: Session)
 end
 
 local function recompute(player: Player, s: Session)
-	s.stats = Tree.ComputeStats(s.levels, s.shards)
+	s.stats = Tree.ComputeStats(s.levels)
 	applyCharacterStats(player, s)
 end
 
 local function syncLeaderstats(s: Session)
-	s.energyValue.Value = math.floor(s.energy)
-	s.shardValue.Value = s.shards
+	s.energyValue.Value = math.floor(s.amounts[MAIN] or 0)
+	s.rebirthValue.Value = s.resets.Rebirth or 0
 end
 
 local function addEnergy(s: Session, amount: number)
-	s.energy += amount
-	s.runEarned += amount
+	s.amounts[MAIN] = (s.amounts[MAIN] or 0) + amount
+	s.earned[MAIN] = (s.earned[MAIN] or 0) + amount
 	s.totalEarned += amount
 	syncLeaderstats(s)
-end
-
-local function clearOrbs(s: Session)
-	for _, orb in ipairs(s.orbs) do
-		orb:Destroy()
-	end
-	table.clear(s.orbs)
 end
 
 local function save(player: Player, s: Session)
@@ -343,11 +356,13 @@ local function save(player: Player, s: Session)
 		return -- never overwrite good data with a session that failed to load
 	end
 	local data = {
-		energy = s.energy,
-		runEarned = s.runEarned,
-		totalEarned = s.totalEarned,
-		shards = s.shards,
+		version = 2,
 		levels = s.levels,
+		amounts = s.amounts,
+		earned = s.earned,
+		resets = s.resets,
+		maxLayer = s.maxLayer,
+		totalEarned = s.totalEarned,
 	}
 	local ds = store :: DataStore
 	local ok, err = pcall(function()
@@ -379,31 +394,80 @@ local function load(player: Player): (boolean, any)
 	return false, nil
 end
 
+-- Copies saved numbers for known layers only, so bad or stale keys are dropped.
+local function readLayerNumbers(src: any, dst: { [string]: number })
+	if type(src) ~= "table" then
+		return
+	end
+	for _, layer in ipairs(Tree.Layers) do
+		local v = tonumber(src[layer.id])
+		if v and v == v and v >= 0 then -- v == v rejects NaN
+			dst[layer.id] = v
+		end
+	end
+end
+
+local function applySave(s: Session, data: any)
+	if type(data) ~= "table" then
+		return
+	end
+	if data.version == 2 then
+		readLayerNumbers(data.amounts, s.amounts)
+		readLayerNumbers(data.earned, s.earned)
+		readLayerNumbers(data.resets, s.resets)
+		s.maxLayer = math.clamp(math.floor(tonumber(data.maxLayer) or 1), 1, #Tree.Layers)
+	else
+		-- Version 1 (before rebirths): one Energy balance plus Shards from the old Ascend.
+		s.amounts[MAIN] = tonumber(data.energy) or 0
+		s.earned[MAIN] = tonumber(data.runEarned) or 0
+		local shards = tonumber(data.shards) or 0
+		if shards > 0 then
+			s.amounts.Ascension = shards
+			s.maxLayer = Tree.LayerIndex.Ascension
+		end
+	end
+	s.totalEarned = tonumber(data.totalEarned) or 0
+	if type(data.levels) == "table" then
+		for id, lvl in pairs(data.levels) do
+			local node = Tree.ById[id]
+			if node and type(lvl) == "number" then
+				s.levels[id] = math.clamp(math.floor(lvl), 0, node.maxLevel)
+			end
+		end
+	end
+end
+
+local function isAdmin(player: Player): boolean
+	if RunService:IsStudio() or table.find(ADMIN_USER_IDS, player.UserId) then
+		return true
+	end
+	return game.CreatorType == Enum.CreatorType.User and player.UserId == game.CreatorId
+end
+
 local function onPlayerAdded(player: Player)
 	local leaderstats = Instance.new("Folder")
 	leaderstats.Name = "leaderstats"
 	local energyValue = Instance.new("NumberValue")
 	energyValue.Name = "Energy"
 	energyValue.Parent = leaderstats
-	local shardValue = Instance.new("IntValue")
-	shardValue.Name = "Shards"
-	shardValue.Parent = leaderstats
+	local rebirthValue = Instance.new("IntValue")
+	rebirthValue.Name = "Rebirths"
+	rebirthValue.Parent = leaderstats
 
 	local s: Session = {
-		energy = 0,
-		runEarned = 0,
-		totalEarned = 0,
-		shards = 0,
 		levels = {},
-		stats = Tree.ComputeStats({}, 0),
+		amounts = {},
+		earned = {},
+		resets = {},
+		maxLayer = 1,
+		totalEarned = 0,
+		stats = Tree.ComputeStats({}),
 		loaded = false,
 		loadFailed = false,
-		clickWindow = 0,
-		clicks = 0,
-		orbTimer = 0,
-		orbs = {},
+		lastClick = 0,
+		autoTimer = 0,
 		energyValue = energyValue,
-		shardValue = shardValue,
+		rebirthValue = rebirthValue,
 	}
 
 	local ok, data = load(player)
@@ -411,20 +475,7 @@ local function onPlayerAdded(player: Player)
 		return -- left while loading
 	end
 	if ok then
-		if type(data) == "table" then
-			s.energy = tonumber(data.energy) or 0
-			s.runEarned = tonumber(data.runEarned) or 0
-			s.totalEarned = tonumber(data.totalEarned) or 0
-			s.shards = tonumber(data.shards) or 0
-			if type(data.levels) == "table" then
-				for id, lvl in pairs(data.levels) do
-					local node = Tree.ById[id]
-					if node and type(lvl) == "number" then
-						s.levels[id] = math.clamp(math.floor(lvl), 0, node.maxLevel)
-					end
-				end
-			end
-		end
+		applySave(s, data)
 	else
 		s.loadFailed = true
 		warn("[UpgradeTree] Could not load data for " .. player.Name .. "; progress this session will NOT be saved.")
@@ -433,6 +484,7 @@ local function onPlayerAdded(player: Player)
 
 	sessions[player] = s
 	leaderstats.Parent = player
+	player:SetAttribute("TreeAdmin", isAdmin(player)) -- only shows the panel; the server re-checks every request
 	recompute(player, s)
 	syncLeaderstats(s)
 	pushState(player, s)
@@ -450,7 +502,6 @@ local function onPlayerRemoving(player: Player)
 		return
 	end
 	sessions[player] = nil
-	clearOrbs(s)
 	save(player, s)
 end
 
@@ -472,10 +523,7 @@ end)
 ---------------------------------------------------------------------------
 GetStateRF.OnServerInvoke = function(player: Player)
 	local s = sessions[player]
-	if not s then
-		return nil
-	end
-	return { levels = s.levels, shards = s.shards, runEarned = s.runEarned, energy = s.energy }
+	return s and stateFor(s)
 end
 
 -- Returns true, levelsBought  or  false, reason. buyMax keeps buying while affordable.
@@ -491,40 +539,89 @@ PurchaseRF.OnServerInvoke = function(player: Player, id: any, buyMax: any)
 	if not node then
 		return false, "Unknown upgrade"
 	end
-	local ok, reason = Tree.CanPurchase(node, s.levels, s.energy)
+	local currency = node.tree
+	local ok, reason = Tree.CanPurchase(node, s.levels, s.amounts[currency] or 0)
 	if not ok then
 		return false, reason
 	end
 	local bought = 0
 	repeat -- bounded by maxLevel: CanPurchase fails once the node is maxed
-		s.energy -= Tree.GetCost(node, s.levels[id] or 0)
+		s.amounts[currency] -= Tree.GetCost(node, s.levels[id] or 0)
 		s.levels[id] = (s.levels[id] or 0) + 1
 		bought += 1
-	until buyMax ~= true or not Tree.CanPurchase(node, s.levels, s.energy)
+	until buyMax ~= true or not Tree.CanPurchase(node, s.levels, s.amounts[currency])
 	recompute(player, s)
 	syncLeaderstats(s)
 	pushState(player, s)
 	return true, bought
 end
 
-AscendRF.OnServerInvoke = function(player: Player)
+-- Developer panel: ("give", layerId) adds a lot of that currency (it also counts
+-- as earned this run, so resets unlock); ("reveal") shows every tree.
+AdminRF.OnServerInvoke = function(player: Player, action: any, layerId: any)
+	local s = sessions[player]
+	if not s or not isAdmin(player) then
+		return false, "Not allowed"
+	end
+	if action == "give" then
+		local k = type(layerId) == "string" and Tree.LayerIndex[layerId]
+		if not k then
+			return false, "Unknown currency"
+		end
+		local amount = if k == 1 then Tree.DEV_GRANT_ENERGY else Tree.DEV_GRANT_OTHER
+		s.amounts[layerId] = (s.amounts[layerId] or 0) + amount
+		s.earned[layerId] = (s.earned[layerId] or 0) + amount
+		s.maxLayer = math.max(s.maxLayer, k)
+	elseif action == "reveal" then
+		s.maxLayer = #Tree.Layers
+	else
+		return false, "Unknown action"
+	end
+	syncLeaderstats(s)
+	pushState(player, s)
+	return true
+end
+
+-- Rebirth / Ascend / ...: returns true, gain  or  false, reason.
+ResetRF.OnServerInvoke = function(player: Player, layerId: any)
 	local s = sessions[player]
 	if not s then
 		return false, "Still loading..."
 	end
-	local gain = Tree.ShardsForRun(s.runEarned)
-	if gain <= 0 then
-		return false, ("Earn %s Energy this run to Ascend"):format(Tree.Format(Tree.ASCEND_MIN))
+	local k = type(layerId) == "string" and Tree.LayerIndex[layerId]
+	if not k or k < 2 then
+		return false, "Invalid reset"
 	end
-	s.shards += gain
-	s.energy = 0
-	s.runEarned = 0
-	s.levels = {}
-	clearOrbs(s)
+	local ok, reason = Tree.CanReset(k, s)
+	if not ok then
+		return false, reason
+	end
+	local gain = Tree.ResetGain(k, s, s.stats)
+
+	-- Wipe every lower layer: currency, this-run totals, reset counts, and its tree.
+	for j = 1, k - 1 do
+		local id = Tree.Layers[j].id
+		s.amounts[id] = 0
+		s.earned[id] = 0
+		s.resets[id] = nil
+	end
+	for id in pairs(s.levels) do
+		if Tree.LayerIndex[Tree.ById[id].tree] < k then
+			s.levels[id] = nil
+		end
+	end
+
+	local layer = Tree.Layers[k]
+	s.amounts[layer.id] = (s.amounts[layer.id] or 0) + gain
+	s.earned[layer.id] = (s.earned[layer.id] or 0) + gain
+	s.resets[layer.id] = (s.resets[layer.id] or 0) + 1
+	s.maxLayer = math.max(s.maxLayer, k)
+
 	recompute(player, s)
+	s.amounts[MAIN] = s.stats.StartEnergy -- head-start upgrades from higher trees
 	syncLeaderstats(s)
 	pushState(player, s)
-	save(player, s)
+	task.spawn(save, player, s)
 	return true, gain
 end
 
@@ -536,15 +633,12 @@ detector.MouseClick:Connect(function(player: Player)
 	if not s then
 		return
 	end
+	-- Crystal cooldown (also the autoclicker guard): clicks during it are ignored.
 	local now = os.clock()
-	if now - s.clickWindow >= 1 then
-		s.clickWindow = now
-		s.clicks = 0
+	if now - s.lastClick < s.stats.ClickCooldown - CLICK_GRACE then
+		return
 	end
-	s.clicks += 1
-	if s.clicks > MAX_CLICKS_PER_SECOND then
-		return -- autoclicker guard
-	end
+	s.lastClick = now
 
 	local amount = s.stats.ClickValue
 	local crit = math.random() < s.stats.CritChance
@@ -556,78 +650,7 @@ detector.MouseClick:Connect(function(player: Player)
 end)
 
 ---------------------------------------------------------------------------
--- Energy orbs
----------------------------------------------------------------------------
-local orbRng = Random.new()
-
-local function spawnOrb(player: Player, s: Session)
-	local angle = orbRng:NextNumber(0, math.pi * 2)
-	local dist = orbRng:NextNumber(20, 90)
-	local origin = CRYSTAL_POSITION + Vector3.new(math.cos(angle) * dist, 50, math.sin(angle) * dist)
-
-	-- Drop the orb onto whatever ground is below it.
-	local params = RaycastParams.new()
-	params.FilterDescendantsInstances = { orbFolder }
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	local hit = workspace:Raycast(origin, Vector3.new(0, -200, 0), params)
-	local groundY = if hit then hit.Position.Y else CRYSTAL_POSITION.Y
-
-	local orb = Instance.new("Part")
-	orb.Name = "EnergyOrb"
-	orb.Shape = Enum.PartType.Ball
-	orb.Size = Vector3.new(2.5, 2.5, 2.5)
-	orb.Material = Enum.Material.Neon
-	orb.Color = Color3.fromRGB(255, 215, 80)
-	orb.Anchored = true
-	orb.CanCollide = false
-	orb.CanQuery = false
-	orb.CanTouch = false
-	orb.Position = Vector3.new(origin.X, groundY + 2.5, origin.Z)
-	orb:SetAttribute("Owner", player.UserId) -- client hides orbs that aren't yours
-	orb.Parent = orbFolder
-	table.insert(s.orbs, orb)
-end
-
-task.spawn(function()
-	while true do
-		local dt = task.wait(0.2)
-		for player, s in pairs(sessions) do
-			-- spawning
-			if s.stats.OrbRate > 0 then
-				s.orbTimer += dt
-				local interval = 60 / s.stats.OrbRate
-				if s.orbTimer >= interval then
-					s.orbTimer -= interval
-					if #s.orbs < MAX_ORBS_PER_PLAYER then
-						spawnOrb(player, s)
-					end
-				end
-			end
-
-			-- collecting (distance check = built-in magnet)
-			local character = player.Character
-			local root = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
-			if root then
-				for i = #s.orbs, 1, -1 do
-					local orb = s.orbs[i]
-					if not orb.Parent then
-						table.remove(s.orbs, i)
-					elseif (orb.Position - root.Position).Magnitude <= s.stats.MagnetRange then
-						local pos = orb.Position
-						table.remove(s.orbs, i)
-						orb:Destroy()
-						local reward = s.stats.OrbReward
-						addEnergy(s, reward)
-						GainFxRE:FireClient(player, reward, false, pos)
-					end
-				end
-			end
-		end
-	end
-end)
-
----------------------------------------------------------------------------
--- Passive income + autosave
+-- Passive income, the free automatic crystal click, and autosave
 ---------------------------------------------------------------------------
 task.spawn(function()
 	local sinceSave = 0
@@ -637,6 +660,13 @@ task.spawn(function()
 		for player, s in pairs(sessions) do
 			if s.stats.PassiveValue > 0 then
 				addEnergy(s, s.stats.PassiveValue)
+			end
+			s.autoTimer += 1
+			if s.autoTimer >= Tree.AUTO_CLICK_SECONDS then
+				s.autoTimer = 0
+				local amount = s.stats.ClickValue -- a normal click, never a crit
+				addEnergy(s, amount)
+				GainFxRE:FireClient(player, amount, false, nil, true)
 			end
 			pushState(player, s)
 		end
