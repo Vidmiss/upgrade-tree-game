@@ -9,19 +9,27 @@ local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local ContextActionService = game:GetService("ContextActionService")
 local RunService = game:GetService("RunService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local player = Players.LocalPlayer
 local Tree = require(ReplicatedStorage:WaitForChild("UpgradeTree"))
+local Store = require(ReplicatedStorage:WaitForChild("Store"))
 local remotes = ReplicatedStorage:WaitForChild("TreeRemotes")
 local PurchaseRF = remotes:WaitForChild("Purchase") :: RemoteFunction
 local ResetRF = remotes:WaitForChild("Reset") :: RemoteFunction
 local GetStateRF = remotes:WaitForChild("GetState") :: RemoteFunction
 local StateUpdateRE = remotes:WaitForChild("StateUpdate") :: RemoteEvent
 local GainFxRE = remotes:WaitForChild("GainFx") :: RemoteEvent
+local StoreNoticeRE = remotes:WaitForChild("StoreNotice") :: RemoteEvent
 
 -- Mirrors the server's progress; amounts/earned/resets are keyed by layer id.
-local state = { levels = {}, amounts = {}, earned = {}, resets = {}, maxLayer = 1 }
+local state = { levels = {}, amounts = {}, earned = {}, resets = {}, maxLayer = 1, passes = {} }
 local MAIN = Tree.Layers[1].id
+
+-- Stats for these upgrade levels, with the game passes we own.
+local function computeStats(levels)
+	return Tree.ComputeStats(levels, Store.EffectsFor(state.passes))
+end
 
 ---------------------------------------------------------------------------
 -- Tiny UI helpers
@@ -608,7 +616,7 @@ local function refreshWorld()
 	end
 
 	-- Reset panels appear once the tree before them has its capstone.
-	local stats = Tree.ComputeStats(levels)
+	local stats = computeStats(levels)
 	for layerId, ui in pairs(resetPanels) do
 		local k = Tree.LayerIndex[layerId]
 		local layer, below = Tree.Layers[k], Tree.Layers[k - 1]
@@ -934,9 +942,9 @@ local function updateCard(id: string)
 	local level = levels[id] or 0
 	local maxed = level >= node.maxLevel
 
-	local without = Tree.ComputeStats(withLevel(levels, id, 0))
-	local now = Tree.ComputeStats(levels)
-	local after = if maxed then now else Tree.ComputeStats(withLevel(levels, id, level + 1))
+	local without = computeStats(withLevel(levels, id, 0))
+	local now = computeStats(levels)
+	local after = if maxed then now else computeStats(withLevel(levels, id, level + 1))
 
 	cardTitle.Text = ("%s  <font size='14' color='%s'>Level %d/%d</font>"):format(node.name, hex(COLORS.muted), level, node.maxLevel)
 
@@ -1065,6 +1073,13 @@ local function buildDevPanel()
 		button(i, ("+%s %s"):format(Tree.Format(amount), layer.currency), layer.color, "give", layer.id)
 	end
 	button(#Tree.Layers + 1, "Reveal all trees", Color3.new(1, 1, 1), "reveal")
+	-- Free store tests, so passes and packs can be tried before they exist on Roblox.
+	for i, pass in ipairs(Store.Passes) do
+		button(#Tree.Layers + 1 + i, "Toggle pass: " .. pass.name, COLORS.gold, "pass", pass.key)
+	end
+	for i, product in ipairs(Store.Products) do
+		button(#Tree.Layers + 1 + #Store.Passes + i, "Free pack: " .. product.name, COLORS.good, "product", product.key)
+	end
 	toggle.Activated:Connect(function()
 		devPanel.Visible = not devPanel.Visible
 	end)
@@ -1110,10 +1125,267 @@ GainFxRE.OnClientEvent:Connect(function(amount: number, crit: boolean, position:
 		TweenService:Create(crystal, TweenInfo.new(0.2, Enum.EasingStyle.Back), { Size = crystalBaseSize }):Play()
 
 		-- Dim, then brighten back over the cooldown: bright again = ready to click
-		local cooldown = Tree.ComputeStats(state.levels).ClickCooldown
+		local cooldown = computeStats(state.levels).ClickCooldown
 		crystal.Color = Color3.fromRGB(40, 50, 70)
 		TweenService:Create(crystal, TweenInfo.new(cooldown, Enum.EasingStyle.Linear), { Color = crystalBaseColor }):Play()
 	end
+end)
+
+---------------------------------------------------------------------------
+-- Store: game passes and Energy packs for Robux (see Store.lua). Roblox shows
+-- the purchase prompt; the server grants what was bought and tells us.
+---------------------------------------------------------------------------
+local storeButton = new("TextButton", {
+	AnchorPoint = Vector2.new(0, 0.5),
+	Position = UDim2.new(0, 12, 0.5, 0), -- left edge, clear of the joystick and the jump/MAX buttons
+	Size = UDim2.fromOffset(104, 44),
+	BackgroundColor3 = COLORS.panel,
+	BackgroundTransparency = 0.15,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 18,
+	TextColor3 = COLORS.gold,
+	Text = "STORE",
+	Parent = gui,
+}, { corner(), stroke(COLORS.gold, 2) })
+
+local storeWindow = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromScale(0.9, 0.8),
+	BackgroundColor3 = COLORS.panel,
+	BackgroundTransparency = 0.05,
+	Visible = false,
+	ZIndex = 5,
+	Parent = gui,
+}, {
+	corner(),
+	stroke(COLORS.gold, 2),
+	new("UISizeConstraint", { MaxSize = Vector2.new(480, 560) }),
+})
+label({
+	Position = UDim2.fromOffset(18, 12),
+	Size = UDim2.new(1, -80, 0, 32),
+	Font = Enum.Font.GothamBlack,
+	TextSize = 26,
+	TextColor3 = COLORS.gold,
+	Text = "STORE",
+	ZIndex = 5,
+	Parent = storeWindow,
+})
+local closeButton = new("TextButton", {
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -12, 0, 12),
+	Size = UDim2.fromOffset(32, 32),
+	BackgroundColor3 = Color3.fromRGB(60, 30, 40),
+	Font = Enum.Font.GothamBlack,
+	TextSize = 16,
+	TextColor3 = Color3.new(1, 1, 1),
+	Text = "X",
+	ZIndex = 5,
+	Parent = storeWindow,
+}, { corner(UDim.new(0, 8)) })
+local storeList = new("ScrollingFrame", {
+	Position = UDim2.fromOffset(12, 54),
+	Size = UDim2.new(1, -24, 1, -66),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 6,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ZIndex = 5,
+	Parent = storeWindow,
+}, {
+	new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+	new("UIPadding", { PaddingRight = UDim.new(0, 10) }),
+})
+
+local function storeHeading(order: number, text: string)
+	label({
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 26),
+		Font = Enum.Font.GothamBlack,
+		TextSize = 16,
+		TextColor3 = COLORS.muted,
+		Text = text,
+		ZIndex = 5,
+		Parent = storeList,
+	})
+end
+
+-- One item: name and description on the left, a buy button on the right.
+local function storeRow(order: number, name: string, accent: Color3)
+	local row = new("Frame", {
+		LayoutOrder = order,
+		Size = UDim2.new(1, 0, 0, 70),
+		BackgroundColor3 = accent:Lerp(Color3.new(0, 0, 0), 0.8),
+		ZIndex = 5,
+		Parent = storeList,
+	}, { corner(UDim.new(0, 8)), stroke(accent:Lerp(Color3.new(0, 0, 0), 0.4), 1.5) })
+	label({
+		Position = UDim2.fromOffset(12, 8),
+		Size = UDim2.new(1, -136, 0, 22),
+		Font = Enum.Font.GothamBold,
+		TextSize = 17,
+		TextColor3 = accent,
+		Text = name,
+		ZIndex = 5,
+		Parent = row,
+	})
+	local desc = label({
+		Position = UDim2.fromOffset(12, 30),
+		Size = UDim2.new(1, -136, 0, 34),
+		TextSize = 13,
+		TextColor3 = Color3.fromRGB(215, 220, 232),
+		TextYAlignment = Enum.TextYAlignment.Top,
+		ZIndex = 5,
+		Parent = row,
+	})
+	local buyButton = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(104, 38),
+		Font = Enum.Font.GothamBlack,
+		TextSize = 16,
+		TextColor3 = Color3.new(1, 1, 1),
+		ZIndex = 5,
+		Parent = row,
+	}, { corner(UDim.new(0, 8)) })
+	return desc, buyButton
+end
+
+local prices: { [string]: number } = {} -- Robux prices from Roblox, by Store key
+local passRows: { [string]: { desc: TextLabel, button: TextButton } } = {}
+local productRows: { [string]: { desc: TextLabel, button: TextButton } } = {}
+
+local function setBuyButton(button: TextButton, text: string, color: Color3, active: boolean)
+	button.Text = text
+	button.BackgroundColor3 = color
+	button.AutoButtonColor = active
+	button.Active = active
+end
+
+local function refreshStore()
+	if not storeWindow.Visible then
+		return
+	end
+	for _, pass in ipairs(Store.Passes) do
+		local ui = passRows[pass.key]
+		ui.desc.Text = pass.desc
+		if state.passes[pass.key] then
+			setBuyButton(ui.button, "OWNED", Color3.fromRGB(40, 110, 60), false)
+		elseif pass.id == 0 then
+			setBuyButton(ui.button, "SOON", Color3.fromRGB(70, 72, 86), false)
+		else
+			setBuyButton(ui.button, if prices[pass.key] then "R$ " .. prices[pass.key] else "BUY", Color3.fromRGB(30, 140, 70), true)
+		end
+	end
+	local stats = computeStats(state.levels)
+	for _, product in ipairs(Store.Products) do
+		local ui = productRows[product.key]
+		ui.desc.Text = ("+%s Energy right now: %s of your income at full clicking speed."):format(
+			Tree.Format(Store.EnergyPackAmount(product, stats)),
+			if product.seconds >= 3600 then (product.seconds / 3600) .. " h" else (product.seconds / 60) .. " min")
+		if product.id == 0 then
+			setBuyButton(ui.button, "SOON", Color3.fromRGB(70, 72, 86), false)
+		else
+			setBuyButton(ui.button, if prices[product.key] then "R$ " .. prices[product.key] else "BUY", Color3.fromRGB(30, 140, 70), true)
+		end
+	end
+end
+
+storeHeading(1, "GAME PASSES  ·  yours forever")
+for i, pass in ipairs(Store.Passes) do
+	local desc, button = storeRow(1 + i, pass.name, COLORS.gold)
+	passRows[pass.key] = { desc = desc, button = button }
+	button.Activated:Connect(function()
+		if pass.id ~= 0 and not state.passes[pass.key] then
+			MarketplaceService:PromptGamePassPurchase(player, pass.id)
+		end
+	end)
+end
+storeHeading(100, "ENERGY PACKS  ·  buy any time")
+for i, product in ipairs(Store.Products) do
+	local desc, button = storeRow(100 + i, product.name, Tree.Layers[1].color)
+	productRows[product.key] = { desc = desc, button = button }
+	button.Activated:Connect(function()
+		if product.id ~= 0 then
+			MarketplaceService:PromptProductPurchase(player, product.id)
+		end
+	end)
+end
+
+-- Fetch the real prices once, the first time the store opens.
+local pricesFetched = false
+local function fetchPrices()
+	pricesFetched = true
+	local function fetch(key: string, id: number, infoType: Enum.InfoType)
+		task.spawn(function()
+			local ok, info = pcall(MarketplaceService.GetProductInfo, MarketplaceService, id, infoType)
+			if ok and info and info.PriceInRobux then
+				prices[key] = info.PriceInRobux
+				refreshStore()
+			end
+		end)
+	end
+	for _, pass in ipairs(Store.Passes) do
+		if pass.id ~= 0 then
+			fetch(pass.key, pass.id, Enum.InfoType.GamePass)
+		end
+	end
+	for _, product in ipairs(Store.Products) do
+		if product.id ~= 0 then
+			fetch(product.key, product.id, Enum.InfoType.Product)
+		end
+	end
+end
+
+local function setStoreOpen(open: boolean)
+	storeWindow.Visible = open
+	if open then
+		if not pricesFetched then
+			fetchPrices()
+		end
+		refreshStore()
+	end
+end
+storeButton.Activated:Connect(function()
+	setStoreOpen(not storeWindow.Visible)
+end)
+closeButton.Activated:Connect(function()
+	setStoreOpen(false)
+end)
+
+-- Short message at the top of the screen after a purchase.
+local toast = label({
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0, 64),
+	Size = UDim2.fromOffset(0, 40),
+	AutomaticSize = Enum.AutomaticSize.X,
+	BackgroundColor3 = COLORS.panel,
+	BackgroundTransparency = 0.1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 18,
+	TextWrapped = false,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextColor3 = COLORS.gold,
+	Visible = false,
+	ZIndex = 6,
+	Parent = gui,
+})
+corner().Parent = toast
+new("UIPadding", { PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16) }).Parent = toast
+local toastToken = 0
+StoreNoticeRE.OnClientEvent:Connect(function(text: string)
+	toastToken += 1
+	local token = toastToken
+	toast.Text = text
+	toast.Visible = true
+	task.delay(4, function()
+		if toastToken == token then
+			toast.Visible = false
+		end
+	end)
 end)
 
 ---------------------------------------------------------------------------
@@ -1128,8 +1400,10 @@ local function applyState(newState)
 	state.earned = newState.earned or {}
 	state.resets = newState.resets or {}
 	state.maxLayer = newState.maxLayer or 1
+	state.passes = newState.passes or {}
 	stateReceived = true
 	refresh()
+	refreshStore()
 end
 
 StateUpdateRE.OnClientEvent:Connect(applyState)

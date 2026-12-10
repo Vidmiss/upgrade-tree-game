@@ -1,6 +1,6 @@
 # Upgrades
 
-Every upgrade in Crystal Ascension, worked out from `src/shared/UpgradeTree.lua`. If the code changes, rebuild this list from the code. Don't edit the numbers by hand. Back to [[progress]].
+Every upgrade in Crystal Ascension, worked out from `src/shared/UpgradeTree.lua`. If the code changes, rebuild this list from the code. Don't edit the numbers by hand. Back to [[Crystal Ascension]] · [[progress]].
 
 ## How to read the tables
 

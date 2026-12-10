@@ -6,7 +6,8 @@
       "$properties": { "Technology": "Future" }
     },
     "ReplicatedStorage": {
-      "UpgradeTree": { "$path": "src/shared/UpgradeTree.lua" }
+      "UpgradeTree": { "$path": "src/shared/UpgradeTree.lua" },
+      "Store": { "$path": "src/shared/Store.lua" }
     },
     "ServerScriptService": {
       "GameServer": { "$path": "src/server/GameServer.server.lua" },

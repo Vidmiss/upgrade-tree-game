@@ -31,6 +31,7 @@ Tree.BaseStats = {
 	WalkSpeed = 16,
 	JumpPower = 50,
 	StartEnergy = 0, -- Energy you start with after any reset
+	AutoClickSeconds = Tree.AUTO_CLICK_SECONDS, -- the free automatic crystal click (the Auto Clicker pass speeds it up)
 	-- One gain multiplier per layer (see Tree.Layers[].gainStat)
 	EnergyMult = 1,
 	RebirthGain = 1,
@@ -399,9 +400,18 @@ function Tree.CanPurchase(node: Node, levels: { [string]: number }, amount: numb
 	return true, nil
 end
 
-function Tree.ComputeStats(levels: { [string]: number }): { [string]: number }
+-- `extra`: effects from outside the trees (game passes, see Store.lua), applied once each.
+function Tree.ComputeStats(levels: { [string]: number }, extra: { Effect }?): { [string]: number }
 	local s: { [string]: number } = table.clone(Tree.BaseStats)
 	local muls: { [string]: number } = {}
+	for _, e in ipairs(extra or {}) do
+		if e.add then
+			s[e.stat] += e.add
+		end
+		if e.mul then
+			muls[e.stat] = (muls[e.stat] or 1) * e.mul
+		end
+	end
 	for _, node in ipairs(Tree.Nodes) do
 		local lvl = levels[node.id] or 0
 		if lvl > 0 then
@@ -420,6 +430,7 @@ function Tree.ComputeStats(levels: { [string]: number }): { [string]: number }
 	end
 	s.CritChance = math.min(s.CritChance, 1)
 	s.ClickCooldown = math.max(s.ClickCooldown, Tree.MIN_CLICK_COOLDOWN)
+	s.AutoClickSeconds = math.max(s.AutoClickSeconds, 1) -- the server ticks once a second
 	s.WalkSpeed = math.min(s.WalkSpeed, Tree.MAX_WALK_SPEED)
 	s.JumpPower = math.min(s.JumpPower, Tree.MAX_JUMP_POWER)
 	local mult = s.Multiplier * s.FinalMult * s.EnergyMult

@@ -255,52 +255,31 @@ for gx = math.floor(minX / CELL), math.floor(maxX / CELL) do
 end
 
 ---------------------------------------------------------------------------
--- Fence along the valley's edge, with an invisible wall just behind it
+-- Fences: posts and rails. The valley's fence is built after the hill
+-- sections (below), so each section's fence can join it.
 ---------------------------------------------------------------------------
 local FENCE = VALLEY - 6 -- studs outside the flat area
+local FENCE_X = FLAT_X + FENCE -- where the side fences run
 local POST_GAP = 10
-do
-	local x1, x2 = -(FLAT_X + FENCE), FLAT_X + FENCE
-	local z1, z2 = FLAT_FAR - FENCE, FLAT_NEAR + FENCE
-	local corners = { Vector3.new(x1, 0, z2), Vector3.new(x2, 0, z2), Vector3.new(x2, 0, z1), Vector3.new(x1, 0, z1) }
-	local function post(p: Vector3): Vector3
-		local top = surfaceAt(p.X, p.Z) + 5
-		block({ Name = "FencePost", Size = Vector3.new(1.6, 5, 1.6), Position = Vector3.new(p.X, top - 2.5, p.Z), Color = WOOD })
-		return Vector3.new(p.X, top - 1.5, p.Z)
-	end
-	for i, a in ipairs(corners) do
-		local b = corners[i % 4 + 1]
-		local steps = math.ceil((b - a).Magnitude / POST_GAP)
-		local prev = post(a)
-		for s = 1, steps do
-			local here = post(a:Lerp(b, s / steps))
-			block({
-				Name = "FenceRail",
-				Size = Vector3.new(0.8, 0.8, (here - prev).Magnitude),
-				CFrame = CFrame.lookAt((prev + here) / 2, here),
-				Color = WOOD,
-				TopSurface = Enum.SurfaceType.Smooth,
-			})
-			prev = here
-		end
-	end
+local HILL_FENCE_U = HILL_FOOT - 6 -- how far into a hill section its fence runs
 
-	local WALL = VALLEY -- just behind the fence, where the hills start
-	local wx, wz1, wz2 = FLAT_X + WALL, FLAT_FAR - WALL, FLAT_NEAR + WALL
-	local height = 600 -- well past the highest jump
-	local function wall(pos: Vector3, size: Vector3)
-		block({
-			Name = "ValleyWall",
-			Size = size,
-			Position = pos + Vector3.new(0, L.GroundY + height / 2, 0),
-			Transparency = 1,
-			CanQuery = false,
-		})
-	end
-	wall(Vector3.new(-wx, 0, (wz1 + wz2) / 2), Vector3.new(2, height, wz2 - wz1))
-	wall(Vector3.new(wx, 0, (wz1 + wz2) / 2), Vector3.new(2, height, wz2 - wz1))
-	wall(Vector3.new(0, 0, wz1), Vector3.new(2 * wx, height, 2))
-	wall(Vector3.new(0, 0, wz2), Vector3.new(2 * wx, height, 2))
+-- A post whose base is at height y; returns the point its rails attach to.
+local function fencePost(x: number, y: number, z: number): (Vector3, BasePart)
+	local p = block({ Name = "FencePost", Size = Vector3.new(1.6, 5, 1.6), Position = Vector3.new(x, y + 2.5, z), Color = WOOD })
+	return Vector3.new(x, y + 3.5, z), p
+end
+local function fenceRail(a: Vector3, b: Vector3): BasePart
+	return block({
+		Name = "FenceRail",
+		Size = Vector3.new(0.8, 0.8, (b - a).Magnitude),
+		CFrame = CFrame.lookAt((a + b) / 2, b),
+		Color = WOOD,
+		TopSurface = Enum.SurfaceType.Smooth,
+	})
+end
+-- Where a rail meets the valley fence's post at (x, z), on the valley floor.
+local function valleyRailPoint(x: number, z: number): Vector3
+	return Vector3.new(x, surfaceAt(x, z) + 3.5, z)
 end
 
 ---------------------------------------------------------------------------
@@ -311,12 +290,12 @@ end
 -- opens up bit by bit. Scenery trees inside a section appear when it opens.
 ---------------------------------------------------------------------------
 local OVERLAP = 4 * MOUNTAIN_CELL -- each section runs over the next one's low front steps, so closed sections read as one hill
-local sections: { { zNear: number, zEnd: number, model: Model } } = {}
+local sections: { { zNear: number, zEnd: number, fenceZ: number, model: Model } } = {}
 do
 	local gates = Instance.new("Model")
 	gates.Name = "ValleyGates"
 	gates.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
-	local halfWidth = FLAT_X + VALLEY -- fence to fence, meeting the invisible side walls
+	local halfWidth = FLAT_X + VALLEY -- out to the invisible side walls, just past the side fences
 	local outerEnd = FLAT_FAR - VALLEY -- where the far mountains start
 	local fronts = {}
 	for k = 2, #Tree.Layers do
@@ -332,7 +311,8 @@ do
 		hill:SetAttribute("FrontZ", zNear) -- where clients put the smoke when it sinks
 		hill:SetAttribute("EndZ", zEnd)
 		hill:SetAttribute("HalfWidth", halfWidth)
-		table.insert(sections, { zNear = zNear, zEnd = zEnd, model = hill })
+		local fenceZ = zNear - HILL_FENCE_U
+		table.insert(sections, { zNear = zNear, zEnd = zEnd, fenceZ = fenceZ, model = hill })
 
 		-- Same pixel blocks, heights and grass/stone/snow colours as the mountains around it.
 		local rows = math.max(1, math.floor((zNear - zEnd) / MOUNTAIN_CELL))
@@ -377,28 +357,26 @@ do
 		end
 
 		-- Like the valley's sides: a fence along the foot of the slope, then an invisible wall.
+		-- The fence runs from one side fence to the other and ends on their posts
+		-- (the valley fence puts a post at fenceZ), so the corners join up.
 		local function surface(x: number, u: number): number
 			local r = math.clamp(math.floor(u / depth), 0, rows - 1)
 			local uc = (r + 0.5) * depth
 			return L.GroundY + hillHeight(cellCenter(x, MOUNTAIN_CELL), zNear - uc, uc)
 		end
-		local fenceU = HILL_FOOT - 6
-		local steps = math.ceil(2 * halfWidth / POST_GAP)
-		local prev
-		for i = 0, steps do
-			local x = -halfWidth + 2 * halfWidth * i / steps
-			local top = surface(x, fenceU) + 5
-			block({ Name = "FencePost", Size = Vector3.new(1.6, 5, 1.6), Position = Vector3.new(x, top - 2.5, zNear - fenceU), Color = WOOD }).Parent = hill
-			local here = Vector3.new(x, top - 1.5, zNear - fenceU)
-			if prev then
-				block({
-					Name = "FenceRail",
-					Size = Vector3.new(0.8, 0.8, (here - prev).Magnitude),
-					CFrame = CFrame.lookAt((prev + here) / 2, here),
-					Color = WOOD,
-					TopSurface = Enum.SurfaceType.Smooth,
-				}).Parent = hill
+		local steps = math.ceil(2 * FENCE_X / POST_GAP)
+		local prev = valleyRailPoint(-FENCE_X, fenceZ)
+		for i = 1, steps do
+			local x = -FENCE_X + 2 * FENCE_X * i / steps
+			local here
+			if i == steps then
+				here = valleyRailPoint(FENCE_X, fenceZ)
+			else
+				local post
+				here, post = fencePost(x, surface(x, HILL_FENCE_U), fenceZ)
+				post.Parent = hill
 			end
+			fenceRail(prev, here).Parent = hill
 			prev = here
 		end
 		block({
@@ -411,6 +389,84 @@ do
 		hill.Parent = gates
 	end
 	gates.Parent = workspace
+end
+
+---------------------------------------------------------------------------
+-- Fence along the valley's edge, with an invisible wall just behind it.
+-- Each side fence has a post where a hill section's fence meets it. The
+-- stretch behind a closed section's fence is hidden with that section's
+-- scenery and shows when it opens, so a closed hill's fence reads as the
+-- valley's corner instead of crossing a fence that runs on into the hill.
+---------------------------------------------------------------------------
+do
+	-- The section whose fence is the nearest one in front of z, if z is behind any.
+	local function behindFence(z: number): Model?
+		local owner = nil
+		for _, sec in ipairs(sections) do -- nearest first
+			if z < sec.fenceZ - 0.01 then
+				owner = sec.model
+			end
+		end
+		return owner
+	end
+	local function place(part: BasePart, z: number)
+		local hill = behindFence(z)
+		if hill then
+			part:SetAttribute("ShowWhenOpen", true)
+			part.Parent = hill
+		end
+	end
+
+	local x1, x2 = -FENCE_X, FENCE_X
+	local z1, z2 = FLAT_FAR - FENCE, FLAT_NEAR + FENCE
+	local corners = { Vector3.new(x1, 0, z2), Vector3.new(x2, 0, z2), Vector3.new(x2, 0, z1), Vector3.new(x1, 0, z1) }
+	for i, a in ipairs(corners) do
+		local b = corners[i % 4 + 1]
+		-- Fixed posts: both corners, plus every hill fence that meets this side.
+		local stops = { 0, 1 }
+		if a.X == b.X then
+			for _, sec in ipairs(sections) do
+				local t = (sec.fenceZ - a.Z) / (b.Z - a.Z)
+				if t > 0 and t < 1 then
+					table.insert(stops, t)
+				end
+			end
+		end
+		table.sort(stops)
+		local function post(t: number): Vector3
+			local p = a:Lerp(b, t)
+			local top, part = fencePost(p.X, surfaceAt(p.X, p.Z), p.Z)
+			place(part, p.Z)
+			return top
+		end
+		local prev = post(0)
+		for n = 2, #stops do
+			local t0, t1 = stops[n - 1], stops[n]
+			local steps = math.ceil((b - a).Magnitude * (t1 - t0) / POST_GAP)
+			for s = 1, steps do
+				local here = post(t0 + (t1 - t0) * s / steps)
+				place(fenceRail(prev, here), (prev.Z + here.Z) / 2)
+				prev = here
+			end
+		end
+	end
+
+	local WALL = VALLEY -- just behind the fence, where the hills start
+	local wx, wz1, wz2 = FLAT_X + WALL, FLAT_FAR - WALL, FLAT_NEAR + WALL
+	local height = 600 -- well past the highest jump
+	local function wall(pos: Vector3, size: Vector3)
+		block({
+			Name = "ValleyWall",
+			Size = size,
+			Position = pos + Vector3.new(0, L.GroundY + height / 2, 0),
+			Transparency = 1,
+			CanQuery = false,
+		})
+	end
+	wall(Vector3.new(-wx, 0, (wz1 + wz2) / 2), Vector3.new(2, height, wz2 - wz1))
+	wall(Vector3.new(wx, 0, (wz1 + wz2) / 2), Vector3.new(2, height, wz2 - wz1))
+	wall(Vector3.new(0, 0, wz1), Vector3.new(2 * wx, height, 2))
+	wall(Vector3.new(0, 0, wz2), Vector3.new(2 * wx, height, 2))
 end
 
 -- The hill section covering (x, z), if any: on the valley floor, or where a

@@ -6,8 +6,10 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local DataStoreService = game:GetService("DataStoreService")
 local RunService = game:GetService("RunService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local Tree = require(ReplicatedStorage:WaitForChild("UpgradeTree"))
+local Store = require(ReplicatedStorage:WaitForChild("Store"))
 
 local DATASTORE_NAME = "UpgradeTreeData_v1" -- same store as before; old saves are migrated on load
 local AUTOSAVE_INTERVAL = 60
@@ -38,6 +40,7 @@ local GetStateRF = makeRemote("RemoteFunction", "GetState") :: RemoteFunction
 local StateUpdateRE = makeRemote("RemoteEvent", "StateUpdate") :: RemoteEvent
 local GainFxRE = makeRemote("RemoteEvent", "GainFx") :: RemoteEvent
 local AdminRF = makeRemote("RemoteFunction", "Admin") :: RemoteFunction
+local StoreNoticeRE = makeRemote("RemoteEvent", "StoreNotice") :: RemoteEvent
 remotes.Parent = ReplicatedStorage
 
 ---------------------------------------------------------------------------
@@ -49,21 +52,35 @@ local function buildCrystal(): BasePart
 		return existing
 	end
 
-	local pedestal = Instance.new("Part")
+	-- Light stone pedestal: a wide plinth, a step, a column and a cap, bottom to top.
+	local pedestal = Instance.new("Model")
 	pedestal.Name = "CrystalPedestal"
-	pedestal.Anchored = true
-	pedestal.Shape = Enum.PartType.Cylinder
-	pedestal.Size = Vector3.new(2, 14, 14)
-	pedestal.CFrame = CFrame.new(CRYSTAL_POSITION + Vector3.new(0, 1, 0)) * CFrame.Angles(0, 0, math.rad(90))
-	pedestal.Material = Enum.Material.Slate
-	pedestal.Color = Color3.fromRGB(45, 45, 60)
+	local y = 0
+	for _, tier in ipairs({
+		{ width = 14, height = 1, color = Color3.fromRGB(205, 198, 182) },
+		{ width = 11, height = 1, color = Color3.fromRGB(218, 212, 197) },
+		{ width = 6, height = 3, color = Color3.fromRGB(232, 227, 214) },
+		{ width = 9, height = 1, color = Color3.fromRGB(240, 236, 226) },
+	}) do
+		local part = Instance.new("Part")
+		part.Name = "Stone"
+		part.Anchored = true
+		part.Size = Vector3.new(tier.width, tier.height, tier.width)
+		part.Position = CRYSTAL_POSITION + Vector3.new(0, y + tier.height / 2, 0)
+		part.Material = Enum.Material.Limestone
+		part.Color = tier.color
+		part.TopSurface = Enum.SurfaceType.Smooth
+		part.Parent = pedestal
+		y += tier.height
+	end
 	pedestal.Parent = workspace
 
 	local crystal = Instance.new("Part")
 	crystal.Name = "EnergyCrystal"
 	crystal.Anchored = true
 	crystal.Size = Vector3.new(6, 6, 6)
-	crystal.CFrame = CFrame.new(CRYSTAL_POSITION + Vector3.new(0, 7, 0))
+	-- Hovers just above the cap: tipped on its corner, the cube reaches ~5.1 studs below its centre.
+	crystal.CFrame = CFrame.new(CRYSTAL_POSITION + Vector3.new(0, y + 6.5, 0))
 		* CFrame.Angles(math.rad(45), math.rad(45), 0)
 	crystal.Material = Enum.Material.Neon
 	crystal.Color = Color3.fromRGB(80, 200, 255)
@@ -280,6 +297,8 @@ type Session = {
 	resets: { [string]: number }, -- resets of that layer since a higher reset
 	maxLayer: number, -- highest layer ever reached (which currencies the HUD shows)
 	totalEarned: number, -- lifetime Energy
+	passes: { [string]: boolean }, -- game passes owned, by Store key (also re-checked with Roblox on join)
+	receipts: { string }, -- the latest Energy pack purchase ids, so a purchase is never granted twice
 	-- runtime
 	stats: { [string]: number },
 	loaded: boolean,
@@ -317,7 +336,7 @@ local function keyFor(player: Player)
 end
 
 local function stateFor(s: Session)
-	return { levels = s.levels, amounts = s.amounts, earned = s.earned, resets = s.resets, maxLayer = s.maxLayer }
+	return { levels = s.levels, amounts = s.amounts, earned = s.earned, resets = s.resets, maxLayer = s.maxLayer, passes = s.passes }
 end
 
 local function pushState(player: Player, s: Session)
@@ -335,7 +354,7 @@ local function applyCharacterStats(player: Player, s: Session)
 end
 
 local function recompute(player: Player, s: Session)
-	s.stats = Tree.ComputeStats(s.levels)
+	s.stats = Tree.ComputeStats(s.levels, Store.EffectsFor(s.passes))
 	applyCharacterStats(player, s)
 end
 
@@ -351,9 +370,10 @@ local function addEnergy(s: Session, amount: number)
 	syncLeaderstats(s)
 end
 
-local function save(player: Player, s: Session)
+-- Returns whether the data was written.
+local function save(player: Player, s: Session): boolean
 	if not store or not s.loaded or s.loadFailed then
-		return -- never overwrite good data with a session that failed to load
+		return false -- never overwrite good data with a session that failed to load
 	end
 	local data = {
 		version = 2,
@@ -363,6 +383,8 @@ local function save(player: Player, s: Session)
 		resets = s.resets,
 		maxLayer = s.maxLayer,
 		totalEarned = s.totalEarned,
+		passes = s.passes,
+		receipts = s.receipts,
 	}
 	local ds = store :: DataStore
 	local ok, err = pcall(function()
@@ -371,6 +393,7 @@ local function save(player: Player, s: Session)
 	if not ok then
 		warn("[UpgradeTree] Save failed for", player.Name, err)
 	end
+	return ok
 end
 
 local function load(player: Player): (boolean, any)
@@ -427,6 +450,20 @@ local function applySave(s: Session, data: any)
 		end
 	end
 	s.totalEarned = tonumber(data.totalEarned) or 0
+	if type(data.passes) == "table" then
+		for key, owned in pairs(data.passes) do
+			if Store.PassByKey[key] and owned == true then
+				s.passes[key] = true
+			end
+		end
+	end
+	if type(data.receipts) == "table" then
+		for _, id in ipairs(data.receipts) do
+			if type(id) == "string" then
+				table.insert(s.receipts, id)
+			end
+		end
+	end
 	if type(data.levels) == "table" then
 		for id, lvl in pairs(data.levels) do
 			local node = Tree.ById[id]
@@ -442,6 +479,48 @@ local function isAdmin(player: Player): boolean
 		return true
 	end
 	return game.CreatorType == Enum.CreatorType.User and player.UserId == game.CreatorId
+end
+
+---------------------------------------------------------------------------
+-- Store: game passes and Energy packs (see Store.lua)
+---------------------------------------------------------------------------
+local MAX_RECEIPTS = 100
+
+-- Asks Roblox which passes the player owns. Passes already saved as owned stay owned.
+local function checkPasses(player: Player, s: Session)
+	local changed = false
+	for _, pass in ipairs(Store.Passes) do
+		if pass.id ~= 0 and not s.passes[pass.key] then
+			local ok, owns = pcall(MarketplaceService.UserOwnsGamePassAsync, MarketplaceService, player.UserId, pass.id)
+			if ok and owns then
+				s.passes[pass.key] = true
+				changed = true
+			elseif not ok then
+				warn("[UpgradeTree] Could not check pass " .. pass.key .. " for " .. player.Name .. ": " .. tostring(owns))
+			end
+		end
+	end
+	if changed and sessions[player] == s then
+		recompute(player, s)
+		pushState(player, s)
+	end
+end
+
+local function grantPass(player: Player, s: Session, pass)
+	s.passes[pass.key] = true
+	recompute(player, s)
+	pushState(player, s)
+	StoreNoticeRE:FireClient(player, ("Thanks! %s is now active."):format(pass.name))
+	task.spawn(save, player, s)
+end
+
+-- Gives an Energy pack and returns how much it gave.
+local function grantEnergyPack(player: Player, s: Session, product): number
+	local amount = Store.EnergyPackAmount(product, s.stats)
+	addEnergy(s, amount)
+	pushState(player, s)
+	StoreNoticeRE:FireClient(player, ("+%s Energy from the %s!"):format(Tree.Format(amount), product.name))
+	return amount
 end
 
 local function onPlayerAdded(player: Player)
@@ -461,6 +540,8 @@ local function onPlayerAdded(player: Player)
 		resets = {},
 		maxLayer = 1,
 		totalEarned = 0,
+		passes = {},
+		receipts = {},
 		stats = Tree.ComputeStats({}),
 		loaded = false,
 		loadFailed = false,
@@ -494,6 +575,7 @@ local function onPlayerAdded(player: Player)
 		applyCharacterStats(player, s)
 	end)
 	applyCharacterStats(player, s)
+	task.spawn(checkPasses, player, s)
 end
 
 local function onPlayerRemoving(player: Player)
@@ -557,7 +639,9 @@ PurchaseRF.OnServerInvoke = function(player: Player, id: any, buyMax: any)
 end
 
 -- Developer panel: ("give", layerId) adds a lot of that currency (it also counts
--- as earned this run, so resets unlock); ("reveal") shows every tree.
+-- as earned this run, so resets unlock); ("reveal") shows every tree;
+-- ("pass", key) turns a game pass on or off and ("product", key) gives an
+-- Energy pack, both for free, to try the store before it is set up.
 AdminRF.OnServerInvoke = function(player: Player, action: any, layerId: any)
 	local s = sessions[player]
 	if not s or not isAdmin(player) then
@@ -574,6 +658,19 @@ AdminRF.OnServerInvoke = function(player: Player, action: any, layerId: any)
 		s.maxLayer = math.max(s.maxLayer, k)
 	elseif action == "reveal" then
 		s.maxLayer = #Tree.Layers
+	elseif action == "pass" then
+		local pass = type(layerId) == "string" and Store.PassByKey[layerId]
+		if not pass then
+			return false, "Unknown pass"
+		end
+		s.passes[pass.key] = if s.passes[pass.key] then nil else true
+		recompute(player, s)
+	elseif action == "product" then
+		local product = type(layerId) == "string" and Store.ProductByKey[layerId]
+		if not product then
+			return false, "Unknown product"
+		end
+		grantEnergyPack(player, s, product)
 	else
 		return false, "Unknown action"
 	end
@@ -626,6 +723,60 @@ ResetRF.OnServerInvoke = function(player: Player, layerId: any)
 end
 
 ---------------------------------------------------------------------------
+-- Robux purchases
+---------------------------------------------------------------------------
+MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player: Player, passId: number, purchased: boolean)
+	local pass = Store.PassById[passId]
+	local s = sessions[player]
+	if purchased and pass and s then
+		grantPass(player, s, pass)
+	end
+end)
+
+-- Roblox calls this for every Energy pack purchase until it returns PurchaseGranted,
+-- including on a later join if the player left first. The purchase id is saved
+-- with the Energy, so a retry never pays out twice.
+MarketplaceService.ProcessReceipt = function(receipt)
+	local product = Store.ProductById[receipt.ProductId]
+	if not product then
+		warn("[UpgradeTree] Unknown developer product " .. tostring(receipt.ProductId) .. "; add its id to Store.lua")
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	local player = Players:GetPlayerByUserId(receipt.PlayerId)
+	local s = player and sessions[player]
+	if not player or not s then
+		return Enum.ProductPurchaseDecision.NotProcessedYet -- not here or still loading: Roblox tries again later
+	end
+	local purchaseId = tostring(receipt.PurchaseId)
+	if table.find(s.receipts, purchaseId) then
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	if store and s.loadFailed then
+		return Enum.ProductPurchaseDecision.NotProcessedYet -- can't save it, so don't take it yet
+	end
+
+	local amount = grantEnergyPack(player, s, product)
+	table.insert(s.receipts, purchaseId)
+	if #s.receipts > MAX_RECEIPTS then
+		table.remove(s.receipts, 1)
+	end
+	if store and not save(player, s) then
+		-- Not saved: take it back so Roblox retries, instead of risking it being lost or given twice.
+		addEnergy(s, -amount)
+		s.amounts[MAIN] = math.max(s.amounts[MAIN], 0) -- in case some was spent while saving
+		syncLeaderstats(s)
+		local i = table.find(s.receipts, purchaseId)
+		if i then
+			table.remove(s.receipts, i)
+		end
+		pushState(player, s)
+		StoreNoticeRE:FireClient(player, "Couldn't save your purchase yet. It will be added automatically, so you won't be charged twice.")
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	return Enum.ProductPurchaseDecision.PurchaseGranted
+end
+
+---------------------------------------------------------------------------
 -- Clicking the crystal
 ---------------------------------------------------------------------------
 detector.MouseClick:Connect(function(player: Player)
@@ -662,7 +813,7 @@ task.spawn(function()
 				addEnergy(s, s.stats.PassiveValue)
 			end
 			s.autoTimer += 1
-			if s.autoTimer >= Tree.AUTO_CLICK_SECONDS then
+			if s.autoTimer >= s.stats.AutoClickSeconds then
 				s.autoTimer = 0
 				local amount = s.stats.ClickValue -- a normal click, never a crit
 				addEnergy(s, amount)

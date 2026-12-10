@@ -33,6 +33,7 @@ Progress saves with DataStores: on leave, every 60 seconds, and on server shutdo
 ```
 default.project.json              Rojo project file (optional)
 src/shared/UpgradeTree.lua        ModuleScript: currencies, every upgrade, costs, effects and resets
+src/shared/Store.lua              ModuleScript: game passes and Energy packs sold for Robux
 src/server/GameServer.server.lua  Script: data, saving, clicks, purchases, resets
 src/server/Valley.server.lua      Script: daytime sky, the valley, mountains, trees and the fence around it
 src/client/TreeUI.client.lua      LocalScript: currency HUD, panel colours, buying, info card, effects
@@ -47,11 +48,12 @@ In Roblox Studio, open a new **Baseplate** place, then:
 | Create this… | …in | Named | Paste the contents of |
 |---|---|---|---|
 | **ModuleScript** | ReplicatedStorage | `UpgradeTree` | `src/shared/UpgradeTree.lua` |
+| **ModuleScript** | ReplicatedStorage | `Store` | `src/shared/Store.lua` |
 | **Script** | ServerScriptService | `GameServer` | `src/server/GameServer.server.lua` |
 | **Script** | ServerScriptService | `Valley` | `src/server/Valley.server.lua` |
 | **LocalScript** | StarterPlayer → StarterPlayerScripts | `TreeUI` | `src/client/TreeUI.client.lua` |
 
-The ModuleScript has to be named exactly `UpgradeTree`. Press **Play**.
+The ModuleScripts have to be named exactly `UpgradeTree` and `Store`. Press **Play**.
 
 ## Install option B: Rojo
 
@@ -79,9 +81,40 @@ An effect either adds to a stat (`add`) or multiplies it per level (`mul`). You 
 
 To use your own crystal model, put a Part named **`EnergyCrystal`** in Workspace. The server uses it instead of building one.
 
+## Store: game passes and Energy packs
+
+The **STORE** button on the left of the screen opens a shop that sells things for Robux:
+
+| Game pass (bought once) | Effect |
+|---|---|
+| 2x Energy | Double all Energy |
+| Auto Clicker | The crystal clicks itself every second instead of every 5 |
+| Lucky Crits | +10% crit chance, +1x crit damage |
+| 2x Reset Rewards | Double what every reset pays |
+| Speed Boots | +8 walk speed, +10 jump power |
+
+| Energy pack (buy any time) | Gives |
+|---|---|
+| Energy Pouch | 10 min of your income (at least 1K) |
+| Energy Crate | 1 h of your income (at least 25K) |
+| Energy Vault | 6 h of your income (at least 500K) |
+
+"Income" means Energy per second while clicking at full speed, plus passive income. That way a pack is worth the same at any point in the game.
+
+**To put them on sale:**
+1. Publish the place.
+2. On the [Creator Dashboard](https://create.roblox.com/dashboard/creations), open the experience. Under **Monetization**, create each **Pass** and each **Developer Product**, and set its price there.
+3. Paste each one's ID into its `id` in `src/shared/Store.lua`.
+
+Until it has an ID, an item shows **SOON** in the store. Prices come from Roblox. The `price` values in `Store.lua` are only suggestions.
+
+How purchases are handled:
+* The server checks which passes a player owns when they join, and grants a pass the moment it's bought. Owned passes are also saved, so a failed check with Roblox doesn't take a pass away.
+* Energy packs go through `ProcessReceipt`. Each purchase ID is saved with the Energy. If the save fails, the Energy is taken back and Roblox retries the purchase later, so a pack is never lost or given twice.
+
 ## Developer panel
 
-A **DEV** button at the top-left opens buttons that add a lot of any currency (1T Energy, or 1M of the others, per click) and reveal every tree. Only you see it: in Studio, and in live servers for the place's owner. To let someone else use it, add their UserId to `ADMIN_USER_IDS` in `GameServer.server.lua`. The server checks every request, so no one else can call it. Change the amounts with `DEV_GRANT_ENERGY` and `DEV_GRANT_OTHER` in `UpgradeTree.lua`.
+A **DEV** button at the top-left opens buttons that add a lot of any currency (1T Energy, or 1M of the others, per click) and reveal every tree. It can also turn any game pass on or off and give any Energy pack for free, so you can try the store before it's set up. Only you see it: in Studio, and in live servers for the place's owner. To let someone else use it, add their UserId to `ADMIN_USER_IDS` in `GameServer.server.lua`. The server checks every request, so no one else can call it. Change the amounts with `DEV_GRANT_ENERGY` and `DEV_GRANT_OTHER` in `UpgradeTree.lua`.
 
 Resources from the panel are saved like any others. In Studio that means your test save, but only if Studio has API access.
 
