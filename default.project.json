@@ -1,0 +1,17 @@
+{
+  "name": "UpgradeTreeGame",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "UpgradeTree": { "$path": "src/shared/UpgradeTree.lua" }
+    },
+    "ServerScriptService": {
+      "GameServer": { "$path": "src/server/GameServer.server.lua" }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "TreeUI": { "$path": "src/client/TreeUI.client.lua" }
+      }
+    }
+  }
+}
