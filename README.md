@@ -5,8 +5,8 @@ Click the Energy Crystal, spend Energy in a branching **upgrade tree**, collect 
 ## How the game plays
 
 1. **Click the glowing crystal** to earn ⚡ Energy.
-2. Open the **Upgrade Tree** with the button at the bottom or the **T** key.
-3. Each node has levels. A node unlocks once every node connected above it is at least level 1.
+2. Walk onto the glowing **MAIN TREE** platform behind the crystal. Every upgrade is a panel on the floor.
+3. **Click or tap a panel** to buy a level. **Hold** to keep buying. Press **F** (or the on-screen **MAX** button) to buy as many levels as you can afford of the panel you're standing on or pointing at. A panel unlocks once every panel connected below it is at least level 1. Grey means locked, blue means unlocked, green means affordable and gold means maxed.
 4. The tree starts at **First Spark** and splits into three branches:
    | Branch | What it does |
    |---|---|
@@ -55,13 +55,13 @@ Saving needs DataStore access. Publish the place, then turn on **Game Settings �
 
 ## Customising the tree
 
-All upgrades live in the `Tree.Nodes` table in `UpgradeTree.lua`. To add one:
+All upgrades live in the `Tree.Nodes` table in `UpgradeTree.lua`. The server builds the 3D platform, panels and beams from it, and `pos` is the panel's (column, row) on the platform: row 0 is the start, and rows grow away from it. To add one:
 
 ```lua
 {
     id = "overclock", name = "Overclock", icon = "🔧", branch = "Economy",
     desc = "+200 Energy per second.",
-    pos = Vector2.new(1, 4),          -- grid cell (column, row) in the tree view
+    pos = Vector2.new(1, 4),          -- (column, row) on the platform
     baseCost = 250_000, costGrowth = 1.8, maxLevel = 10,
     requires = { "fusion" },          -- connecting lines are drawn automatically
     effects = { { stat = "Passive", add = 200 } },

@@ -98,6 +98,158 @@ orbFolder.Name = "TreeOrbs"
 orbFolder.Parent = workspace
 
 ---------------------------------------------------------------------------
+-- World: one glowing platform per tree, generated from UpgradeTree.lua.
+-- Panels are shared parts; each client colours them for its own progress.
+---------------------------------------------------------------------------
+local function makePart(props: { [string]: any }): BasePart
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Material = Enum.Material.SmoothPlastic
+	local parent = props.Parent
+	props.Parent = nil
+	for k, v in pairs(props) do
+		(p :: any)[k] = v
+	end
+	p.Parent = parent
+	return p
+end
+
+local function buildTree(treeId: string, def, parent: Instance)
+	local L = Tree.Layout
+	local model = Instance.new("Model")
+	model.Name = treeId
+	model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent -- clients always have the whole tree
+
+	local nodes = {}
+	local minCol, maxCol, maxRow = math.huge, -math.huge, 0
+	for _, node in ipairs(Tree.Nodes) do
+		if node.tree == treeId then
+			table.insert(nodes, node)
+			minCol = math.min(minCol, node.pos.X)
+			maxCol = math.max(maxCol, node.pos.X)
+			maxRow = math.max(maxRow, node.pos.Y)
+		end
+	end
+
+	-- Platform + neon rails
+	local o = def.origin
+	local left = o.X + minCol * L.SpacingX - L.PanelSize.X / 2 - L.Margin
+	local right = o.X + maxCol * L.SpacingX + L.PanelSize.X / 2 + L.Margin
+	local near = o.Z + L.PanelSize.Z / 2 + L.NearMargin
+	local far = o.Z - maxRow * L.SpacingZ - L.PanelSize.Z / 2 - L.Margin
+	local w, d = right - left, near - far
+	local cx, cz = (left + right) / 2, (near + far) / 2
+	local top = L.PlatformTop
+
+	makePart({
+		Name = "Platform",
+		Size = Vector3.new(w, 1, d),
+		Position = Vector3.new(cx, top - 0.5, cz),
+		Color = def.color:Lerp(Color3.new(0, 0, 0.08), 0.82),
+		CanQuery = false,
+		Parent = model,
+	})
+	local rails = {
+		{ Vector3.new(w + 1, 1.2, 1), Vector3.new(cx, top - 0.4, near) },
+		{ Vector3.new(w + 1, 1.2, 1), Vector3.new(cx, top - 0.4, far) },
+		{ Vector3.new(1, 1.2, d + 1), Vector3.new(left, top - 0.4, cz) },
+		{ Vector3.new(1, 1.2, d + 1), Vector3.new(right, top - 0.4, cz) },
+	}
+	for _, r in ipairs(rails) do
+		makePart({
+			Name = "Rail", Size = r[1], Position = r[2], Color = def.color,
+			Material = Enum.Material.Neon, CanQuery = false, Parent = model,
+		})
+	end
+
+	-- Big floor label in the near-left corner
+	local labelPart = makePart({
+		Name = "FloorLabel",
+		Size = Vector3.new(44, 0.05, 12),
+		Position = Vector3.new(left + 24, top + 0.03, near - 8),
+		Transparency = 1, CanCollide = false, CanQuery = false, CanTouch = false,
+		Parent = model,
+	})
+	local sg = Instance.new("SurfaceGui")
+	sg.Face = Enum.NormalId.Top
+	sg.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	sg.PixelsPerStud = 25
+	sg.LightInfluence = 0
+	sg.Parent = labelPart
+	for i, info in ipairs({ { def.title, 0, 0.62, Enum.Font.GothamBlack }, { def.subtitle, 0.62, 0.38, Enum.Font.GothamBold } }) do
+		local t = Instance.new("TextLabel")
+		t.BackgroundTransparency = 1
+		t.Position = UDim2.fromScale(0, info[2])
+		t.Size = UDim2.fromScale(1, info[3])
+		t.Text = info[1]
+		t.Font = info[4]
+		t.TextScaled = true
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		t.TextColor3 = def.color
+		t.TextTransparency = if i == 1 then 0.15 else 0.4
+		t.Parent = sg
+	end
+
+	-- Beams to each requirement (lie flat under the panels)
+	local beams = Instance.new("Folder")
+	beams.Name = "Beams"
+	beams.Parent = model
+	for _, node in ipairs(nodes) do
+		for _, reqId in ipairs(node.requires) do
+			local a = Tree.NodeWorldPosition(Tree.ById[reqId])
+			local b = Tree.NodeWorldPosition(node)
+			a = Vector3.new(a.X, top + 0.05, a.Z)
+			b = Vector3.new(b.X, top + 0.05, b.Z)
+			local beam = makePart({
+				Name = reqId .. "->" .. node.id,
+				Size = Vector3.new(0.8, 0.1, (b - a).Magnitude),
+				CFrame = CFrame.lookAt((a + b) / 2, b),
+				CanCollide = false, CanQuery = false, CanTouch = false,
+				Color = Color3.fromRGB(55, 58, 75),
+				Parent = beams,
+			})
+			beam:SetAttribute("BeamFrom", reqId)
+			beam:SetAttribute("BeamTo", node.id)
+		end
+	end
+
+	-- Panels: the clickable/standable part, plus a wider glowing rim under it
+	local panels = Instance.new("Folder")
+	panels.Name = "Panels"
+	panels.Parent = model
+	for _, node in ipairs(nodes) do
+		local pos = Tree.NodeWorldPosition(node)
+		local panel = makePart({
+			Name = node.id,
+			Size = L.PanelSize,
+			Position = pos,
+			Color = Color3.fromRGB(34, 36, 48),
+			Parent = panels,
+		})
+		panel:SetAttribute("NodeId", node.id)
+		makePart({
+			Name = "Rim",
+			Size = L.PanelSize + Vector3.new(1, -0.2, 1),
+			Position = Vector3.new(pos.X, top + (L.PanelSize.Y - 0.2) / 2, pos.Z),
+			Color = Color3.fromRGB(60, 62, 78),
+			CanCollide = false, CanQuery = false, CanTouch = false,
+			Parent = panel,
+		})
+	end
+
+	model.Parent = parent
+end
+
+local treesFolder = Instance.new("Folder")
+treesFolder.Name = "UpgradeTrees"
+for treeId, def in pairs(Tree.Trees) do
+	buildTree(treeId, def, treesFolder)
+end
+treesFolder.Parent = workspace
+
+---------------------------------------------------------------------------
 -- Sessions
 ---------------------------------------------------------------------------
 type Session = {
@@ -118,7 +270,26 @@ type Session = {
 }
 
 local sessions: { [Player]: Session } = {}
-local store = DataStoreService:GetDataStore(DATASTORE_NAME)
+-- GetDataStore can throw in an unpublished place or when Studio API access is
+-- off. Without this pcall that error would stop the whole script, so the
+-- crystal would show up but clicks would never count.
+local store: DataStore? = nil
+do
+	local ok, result = pcall(function()
+		return DataStoreService:GetDataStore(DATASTORE_NAME)
+	end)
+	if ok then
+		store = result
+	else
+		warn("[UpgradeTree] DataStores unavailable; progress will NOT be saved:", result)
+	end
+end
+
+-- Errors that retrying won't fix (unpublished place, API access off).
+local function isPermanentStoreError(err: any): boolean
+	local msg = tostring(err)
+	return msg:find("publish") ~= nil or msg:find("StudioAccessToApisNotAllowed") ~= nil
+end
 
 local function keyFor(player: Player)
 	return "player_" .. player.UserId
@@ -168,7 +339,7 @@ local function clearOrbs(s: Session)
 end
 
 local function save(player: Player, s: Session)
-	if not s.loaded or s.loadFailed then
+	if not store or not s.loaded or s.loadFailed then
 		return -- never overwrite good data with a session that failed to load
 	end
 	local data = {
@@ -178,8 +349,9 @@ local function save(player: Player, s: Session)
 		shards = s.shards,
 		levels = s.levels,
 	}
+	local ds = store :: DataStore
 	local ok, err = pcall(function()
-		store:SetAsync(keyFor(player), data)
+		ds:SetAsync(keyFor(player), data)
 	end)
 	if not ok then
 		warn("[UpgradeTree] Save failed for", player.Name, err)
@@ -187,14 +359,21 @@ local function save(player: Player, s: Session)
 end
 
 local function load(player: Player): (boolean, any)
+	local ds = store
+	if not ds then
+		return false, nil -- no DataStores: play unsaved, starting from zero
+	end
 	for attempt = 1, 3 do
 		local ok, result = pcall(function()
-			return store:GetAsync(keyFor(player))
+			return ds:GetAsync(keyFor(player))
 		end)
 		if ok then
 			return true, result
 		end
 		warn(("[UpgradeTree] Load attempt %d failed for %s: %s"):format(attempt, player.Name, tostring(result)))
+		if isPermanentStoreError(result) then
+			break -- don't make the player wait (with clicks ignored) for retries that can't work
+		end
 		task.wait(1)
 	end
 	return false, nil
@@ -299,7 +478,8 @@ GetStateRF.OnServerInvoke = function(player: Player)
 	return { levels = s.levels, shards = s.shards, runEarned = s.runEarned, energy = s.energy }
 end
 
-PurchaseRF.OnServerInvoke = function(player: Player, id: any)
+-- Returns true, levelsBought  or  false, reason. buyMax keeps buying while affordable.
+PurchaseRF.OnServerInvoke = function(player: Player, id: any, buyMax: any)
 	local s = sessions[player]
 	if not s then
 		return false, "Still loading..."
@@ -315,13 +495,16 @@ PurchaseRF.OnServerInvoke = function(player: Player, id: any)
 	if not ok then
 		return false, reason
 	end
-	local cost = Tree.GetCost(node, s.levels[id] or 0)
-	s.energy -= cost
-	s.levels[id] = (s.levels[id] or 0) + 1
+	local bought = 0
+	repeat -- bounded by maxLevel: CanPurchase fails once the node is maxed
+		s.energy -= Tree.GetCost(node, s.levels[id] or 0)
+		s.levels[id] = (s.levels[id] or 0) + 1
+		bought += 1
+	until buyMax ~= true or not Tree.CanPurchase(node, s.levels, s.energy)
 	recompute(player, s)
 	syncLeaderstats(s)
 	pushState(player, s)
-	return true, nil
+	return true, bought
 end
 
 AscendRF.OnServerInvoke = function(player: Player)

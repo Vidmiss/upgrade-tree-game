@@ -39,6 +39,7 @@ export type Node = {
 	maxLevel: number,
 	requires: { string },
 	effects: { Effect },
+	tree: string?, -- which platform it's on; defaults to "Points"
 }
 
 Tree.Nodes = {
@@ -163,15 +164,47 @@ Tree.Nodes = {
 	},
 } :: { Node }
 
+-- Each tree is its own glowing platform in the world. A node's `tree` field
+-- picks its platform (default "Points"). `origin` is where the tree's row-0,
+-- column-0 node sits; rows grow toward -Z, columns run along X.
+Tree.Trees = {
+	Points = {
+		title = "MAIN TREE",
+		subtitle = "⚡ ENERGY",
+		origin = Vector3.new(0, 0, -60),
+		color = Color3.fromRGB(80, 200, 255),
+	},
+}
+
+-- World layout, in studs. The server builds the 3D tree from these.
+Tree.Layout = {
+	SpacingX = 14,
+	SpacingZ = 12,
+	PanelSize = Vector3.new(10, 0.6, 6),
+	PlatformTop = 1, -- height of the platform's top surface
+	Margin = 8, -- platform border around the outer panels
+	NearMargin = 18, -- extra room at the start end for the floor label
+}
+
 Tree.ById = {} :: { [string]: Node }
 for _, node in ipairs(Tree.Nodes) do
 	assert(Tree.ById[node.id] == nil, "Duplicate upgrade id: " .. node.id)
+	node.tree = node.tree or "Points"
+	assert(Tree.Trees[node.tree], ("Upgrade %s is in unknown tree %s"):format(node.id, node.tree))
 	Tree.ById[node.id] = node
 end
 for _, node in ipairs(Tree.Nodes) do
 	for _, req in ipairs(node.requires) do
 		assert(Tree.ById[req], ("Upgrade %s requires unknown id %s"):format(node.id, req))
+		assert(Tree.ById[req].tree == node.tree, ("Upgrade %s requires %s from another tree"):format(node.id, req))
 	end
+end
+
+-- Centre of a node's panel in the world.
+function Tree.NodeWorldPosition(node: Node): Vector3
+	local L = Tree.Layout
+	local origin = Tree.Trees[node.tree].origin
+	return origin + Vector3.new(node.pos.X * L.SpacingX, L.PlatformTop + L.PanelSize.Y / 2, -node.pos.Y * L.SpacingZ)
 end
 
 Tree.BranchColors = {
